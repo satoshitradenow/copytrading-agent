@@ -11,7 +11,6 @@
 import type * as hl from "@nktkas/hyperliquid";
 import type { CopyTradingConfig } from "../config/index.js";
 import { logger, type Logger } from "../utils/logger.js";
-import { LeaderState } from "../domain/leaderState.js";
 
 /**
  * Handle for managing an active subscription.
@@ -29,14 +28,12 @@ export class SubscriptionService {
   /**
    * @param subscriptionClient - Hyperliquid WebSocket subscription client
    * @param config - Copy trading configuration
-   * @param leaderState - Leader state store to update
    * @param onLeaderFill - Optional callback to trigger on each fill event
    * @param log - Logger instance
    */
   constructor(
     private readonly subscriptionClient: hl.SubscriptionClient,
     private readonly config: CopyTradingConfig,
-    private readonly leaderState: LeaderState,
     private readonly onLeaderFill?: () => void | Promise<void>,
     private readonly log: Logger = logger,
   ) {}
@@ -61,8 +58,7 @@ export class SubscriptionService {
       (event) => {
         this.log.debug("Received leader fills event", { count: event.fills.length });
 
-        // Update leader state incrementally
-        this.leaderState.handleFillEvent(event);
+        if (event.isSnapshot || event.fills.length === 0) return;
 
         // Trigger sync callback (e.g., to execute follower orders)
         void this.onLeaderFill?.();

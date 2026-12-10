@@ -1,0 +1,119 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { ExchangeClient } from "@nktkas/hyperliquid";
+import { privateKeyToAccount } from "viem/accounts";
+import { loadConfig } from "../dist/config/index.js";
+import { LeaderState } from "../dist/domain/leaderState.js";
+import { FollowerState } from "../dist/domain/followerState.js";
+import { MarketMetadataService } from "../dist/services/marketMetadata.js";
+import { Reconciler } from "../dist/services/reconciler.js";
+import { TradeExecutor } from "../dist/services/tradeExecutor.js";
+
+const leader = "0x1111111111111111111111111111111111111111";
+const vault = "0x2222222222222222222222222222222222222222";
+const privateKey = `0x${"3".repeat(64)}`;
+
+function state(equity, coin, size, price) {
+  return {
+    marginSummary: { accountValue: equity, totalNtlPos: "0", totalMarginUsed: "0" },
+    withdrawable: equity,
+    assetPositions: coin ? [{
+      type: "oneWay",
+      position: {
+        coin, szi: size, entryPx: price, positionValue: "10000",
+        marginUsed: "1000", leverage: { value: 5 }, liquidationPx: null,
+      },
+    }] : [],
+  };
+}
+
+async function runSync(dryRun, failDex = false, unified = false) {
+  const submitted = [];
+  const plans = [];
+  const snapshots = [];
+  const log = {
+    debug() {}, warn() {}, error() {},
+    info(message, data) {
+      if (message === "Dry run: planned copy orders") plans.push(data);
+    },
+  };
+  const infoClient = {
+    perpDexs: async () => [null, { name: "test" }, { name: "xyz" }],
+    async metaAndAssetCtxs(options) {
+      return options?.dex
+        ? [{ universe: [{ name: "xyz:BRENTOIL", szDecimals: 2 }] }, [{ markPx: "88.553" }]]
+        : [{ universe: [{ name: "ETH", szDecimals: 4 }] }, [{ markPx: "1477.12" }]];
+    },
+    async spotClearinghouseState() {
+      return { balances: [{ coin: "USDC", total: "500000" }] };
+    },
+    async clearinghouseState({ user, dex }) {
+      snapshots.push([user, dex]);
+      if (dex && failDex) throw new Error("Missing DEX snapshot");
+      if (user === vault) return state(dex ? "0" : "1000");
+      return dex ? state("50000", "xyz:BRENTOIL", "4000", "88.553")
+        : state("200000", "ETH", "25", "1477.12");
+    },
+  };
+  const transport = {
+    isTestnet: true,
+    async request(endpoint, body) {
+      assert.equal(endpoint, "exchange");
+      submitted.push(body);
+      return { status: "ok", response: { type: "order", data: { statuses: [] } } };
+    },
+  };
+  const leaderState = new LeaderState();
+  const followerState = new FollowerState();
+  const accountModeTransport = {
+    request: async (_endpoint, { user }) => unified && user === leader ? "unifiedAccount" : "disabled",
+  };
+  const reconciler = new Reconciler(infoClient, accountModeTransport, { leaderAddress: leader, perpDexs: ["xyz"] },
+    leaderState, followerState, vault, log);
+  const executor = new TradeExecutor({
+    exchangeClient: new ExchangeClient({ transport, wallet: privateKeyToAccount(privateKey) }),
+    reconcile: () => reconciler.reconcileOnce(),
+    followerAddress: vault, vaultAddress: vault, dryRun, leaderState, followerState, log,
+    metadataService: new MarketMetadataService(infoClient, ["xyz"], log),
+    risk: { copyRatio: 1, maxLeverage: 4, maxNotionalUsd: 2000, maxSlippageBps: 25 },
+  });
+  await executor.syncWithLeader();
+  return { submitted, plans, snapshots };
+}
+
+test("dry run plans native and HIP-3 orders for the vault without a submission", async () => {
+  const { submitted, plans, snapshots } = await runSync(true);
+  assert.deepEqual(submitted, []);
+  assert.equal(plans.length, 1);
+  assert.equal(plans[0].vaultAddress, vault);
+  assert.deepEqual(plans[0].orders.map(({ a, s }) => [a, s]), [[0, "0.1000"], [120000, "16.00"]]);
+  assert.deepEqual(snapshots, [[leader, undefined], [leader, "xyz"], [vault, undefined], [vault, "xyz"]]);
+});
+
+test("signed orders route to the vault without a builder fee", async () => {
+  const { submitted } = await runSync(false);
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].vaultAddress, vault);
+  assert.equal(submitted[0].action.builder, undefined);
+  assert.deepEqual(submitted[0].action.orders.map(({ a, p }) => [a, p]), [[0, "1480.8"], [120000, "88.774"]]);
+});
+
+test("missing DEX snapshot blocks the entire order batch", async () => {
+  const { submitted } = await runSync(false, true);
+  assert.deepEqual(submitted, []);
+});
+
+test("unified leader sizes both markets against the shared USDC collateral", async () => {
+  const { plans } = await runSync(true, false, true);
+  assert.deepEqual(plans[0].orders.map(({ s }) => s), ["0.0500", "8.00"]);
+});
+
+test("fresh configuration defaults to dry run", () => {
+  const env = process.env;
+  process.env = { LEADER_ADDRESS: leader, FOLLOWER_PRIVATE_KEY: privateKey };
+  try {
+    assert.equal(loadConfig().dryRun, true);
+  } finally {
+    process.env = env;
+  }
+});

@@ -18,10 +18,9 @@ import { FollowerState } from "../domain/followerState.js";
  * Manages periodic reconciliation of leader and follower states.
  */
 export class Reconciler {
-  private intervalHandle: NodeJS.Timeout | null = null;
-
   constructor(
     private readonly infoClient: hl.InfoClient,
+    private readonly transport: Pick<hl.HttpTransport, "request">,
     private readonly config: CopyTradingConfig,
     private readonly leaderState: LeaderState,
     private readonly followerState: FollowerState,
@@ -36,52 +35,33 @@ export class Reconciler {
    * Fetches happen in parallel for efficiency.
    */
   async reconcileOnce() {
+    const dexes = [undefined, ...this.config.perpDexs];
+    const getAccount = async (user: `0x${string}`) => {
+      const [states, mode] = await Promise.all([
+        Promise.all(dexes.map((dex) => this.infoClient.clearinghouseState({
+          user,
+          ...(dex ? { dex } : {}),
+        }))),
+        this.transport.request<unknown>("info", { type: "userAbstraction", user }),
+      ]);
+      if (mode === "unifiedAccount") {
+        const { balances } = await this.infoClient.spotClearinghouseState({ user });
+        // Native and XYZ perps share one USDC collateral balance in this mode.
+        const collateral = Number(balances.find((balance) => balance.coin === "USDC")?.total ?? 0);
+        return { states, collateral };
+      }
+      if (mode === "standard" || mode === "disabled" || mode === "default" || mode === "dexAbstraction") {
+        return { states, collateral: undefined };
+      }
+      throw new Error(`Unsupported Hyperliquid account mode: ${String(mode)}`);
+    };
     const [leader, follower] = await Promise.all([
-      this.infoClient.clearinghouseState({ user: this.config.leaderAddress as `0x${string}` }),
-      this.infoClient.clearinghouseState({ user: this.followerAddress }),
+      getAccount(this.config.leaderAddress),
+      getAccount(this.followerAddress),
     ]);
 
-    this.leaderState.applyClearinghouseState(leader);
-    this.followerState.applyClearinghouseState(follower);
+    this.leaderState.applyClearinghouseStates(leader.states, leader.collateral);
+    this.followerState.applyClearinghouseStates(follower.states, follower.collateral);
     this.log.debug("Reconciled leader/follower states");
-  }
-
-  /**
-   * Starts the periodic reconciliation loop.
-   * No-op if already running.
-   */
-  start() {
-    if (this.intervalHandle) {
-      return;
-    }
-
-    this.log.info("Starting reconciler loop", {
-      intervalMs: this.config.reconciliationIntervalMs,
-    });
-
-    const tick = async () => {
-      try {
-        await this.reconcileOnce();
-      } catch (error) {
-        this.log.error("Reconciliation loop error", { error });
-      }
-    };
-
-    // Run immediately on start
-    void tick();
-    // Schedule periodic ticks
-    this.intervalHandle = setInterval(tick, this.config.reconciliationIntervalMs);
-  }
-
-  /**
-   * Stops the periodic reconciliation loop.
-   * No-op if not running.
-   */
-  stop() {
-    if (!this.intervalHandle) {
-      return;
-    }
-    clearInterval(this.intervalHandle);
-    this.intervalHandle = null;
   }
 }

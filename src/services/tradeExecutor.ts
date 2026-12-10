@@ -23,37 +23,11 @@ const MIN_ABS_DELTA = 1e-6;
 /** Exchange minimum order notional (USD). Override with env MIN_ORDER_NOTIONAL_USD if needed. */
 const MIN_ORDER_NOTIONAL_USD = Number(process.env.MIN_ORDER_NOTIONAL_USD ?? 10);
 
-/**
- * Determines the number of decimal places in a number's string representation.
- * Used to match the price precision of the mark price.
- */
-function getDecimalPlaces(value: number): number {
-  const str = value.toString();
-  const decimalIndex = str.indexOf(".");
-  if (decimalIndex === -1) {
-    return 0;
-  }
-  return str.length - decimalIndex - 1;
-}
-
-/**
- * Rounds a price to match the precision of a reference price (mark price).
- * This ensures orders comply with Hyperliquid's tick size requirements.
- */
-function roundToMarkPricePrecision(price: number, markPrice: number): string {
-  const decimals = getDecimalPlaces(markPrice);
-  const rounded = Number(price.toFixed(decimals));
-  
-  // Format with fixed decimals and strip trailing zeros if any
-  let result = rounded.toFixed(decimals);
-  
-  // Only strip trailing zeros after the decimal point, keep the number valid
-  if (decimals > 0) {
-    result = result.replace(/\.?0+$/, "");
-  }
-  
-  // Ensure we have at least one digit
-  return result || "0";
+function formatPerpPrice(price: number, sizeDecimals: number, isBuy: boolean): string {
+  const decimals = Math.max(0, Math.min(6 - sizeDecimals, 4 - Math.floor(Math.log10(price))));
+  const scale = 10 ** decimals;
+  const tick = isBuy ? Math.floor(price * scale) : Math.ceil(price * scale);
+  return String(tick / scale);
 }
 
 /**
@@ -62,8 +36,9 @@ function roundToMarkPricePrecision(price: number, markPrice: number): string {
 interface TradeExecutorDeps {
   /** Hyperliquid exchange client for placing orders */
   exchangeClient: hl.ExchangeClient;
-  /** Hyperliquid info client for fetching account state */
-  infoClient: hl.InfoClient;
+  reconcile: () => Promise<void>;
+  dryRun: boolean;
+  vaultAddress: `0x${string}` | undefined;
   /** Follower trading address */
   followerAddress: `0x${string}`;
   /** Leader state store */
@@ -108,16 +83,14 @@ export class TradeExecutor {
     this.syncing = true;
     try {
       // Ensure market metadata is loaded and mark prices are current
-      await this.deps.metadataService.ensureLoaded();
       await this.deps.metadataService.refreshMarkPrices();
 
-      // CRITICAL: Fetch fresh follower state from exchange before calculating deltas
-      // This prevents stale state causing "reduce only would increase position" errors
-      const followerState = await this.deps.infoClient.clearinghouseState({
-        user: this.deps.followerAddress,
-      });
-      this.deps.followerState.applyClearinghouseState(followerState);
-      this.log.debug("Refreshed follower state before sync");
+      await this.deps.reconcile();
+      if (!(this.deps.leaderState.getMetrics().accountValueUsd > 0) ||
+          !(this.deps.followerState.getMetrics().accountValueUsd > 0)) {
+        this.log.warn("Skipping copy sync because account equity is unavailable");
+        return;
+      }
 
       // Compute leader's current leverage for each position
       const targets = this.deps.leaderState.computeTargets(this.deps.metadataService);
@@ -169,7 +142,7 @@ export class TradeExecutor {
         // Filter out orders that round to zero size (too small to trade)
         .filter((order) => {
           const size = parseFloat(order.s);
-          if (size === 0 || !isFinite(size)) {
+          if (size <= 0 || !Number.isFinite(size) || Number(order.p) <= 0) {
             this.log.debug(`Skipping zero-size order for asset ${order.a}`);
             return false;
           }
@@ -181,6 +154,15 @@ export class TradeExecutor {
         return;
       }
       
+      if (this.deps.dryRun) {
+        this.log.info("Dry run: planned copy orders", {
+          follower: this.deps.followerAddress,
+          vaultAddress: this.deps.vaultAddress,
+          orders,
+        });
+        return;
+      }
+
       this.log.info("Submitting follower sync orders", {
         orders: orders.length,
         coins: orders.map((o) => o.a),
@@ -191,7 +173,7 @@ export class TradeExecutor {
         const response = await this.deps.exchangeClient.order({
           orders,
           grouping: "na",
-        });
+        }, this.deps.vaultAddress ? { vaultAddress: this.deps.vaultAddress } : undefined);
         
         // Log successful fills and any errors
         const statuses = response.response.data.statuses;
@@ -278,8 +260,8 @@ export class TradeExecutor {
       return sameDirection && Math.abs(targetSize) < Math.abs(currentSize);
     })();
 
-    // Round price to match mark price precision (Hyperliquid's tick size)
-    const priceStr = roundToMarkPricePrecision(price, markPrice);
+    // Round within the configured slippage cap to a valid perp price
+    const priceStr = formatPerpPrice(price, metadata.sizeDecimals, sideIsBuy);
 
     // Build Hyperliquid order object
     return {

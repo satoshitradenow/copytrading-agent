@@ -83,21 +83,21 @@ export class TraderStateStore {
    * This is the authoritative source of truth for position state.
    * @param state - Complete clearinghouse state from Hyperliquid Info API
    */
-  applyClearinghouseState(state: ClearinghouseStateResponse) {
+  applyClearinghouseStates(states: ClearinghouseStateResponse[], collateral?: number) {
     const now = Date.now();
 
     // Update account-level metrics
     this.metrics = {
-      accountValueUsd: toFloat(state.marginSummary.accountValue),
-      totalNotionalUsd: toFloat(state.marginSummary.totalNtlPos),
-      totalMarginUsedUsd: toFloat(state.marginSummary.totalMarginUsed),
-      withdrawableUsd: toFloat(state.withdrawable),
+      accountValueUsd: collateral ?? states.reduce((total, state) => total + toFloat(state.marginSummary.accountValue), 0),
+      totalNotionalUsd: states.reduce((total, state) => total + toFloat(state.marginSummary.totalNtlPos), 0),
+      totalMarginUsedUsd: states.reduce((total, state) => total + toFloat(state.marginSummary.totalMarginUsed), 0),
+      withdrawableUsd: states.reduce((total, state) => total + toFloat(state.withdrawable), 0),
       lastUpdatedMs: now,
     };
 
     // Rebuild position map from snapshot
     this.positions.clear();
-    for (const entry of state.assetPositions) {
+    for (const entry of states.flatMap((state) => state.assetPositions)) {
       // Only handle one-way positions (not hedged mode)
       if (entry.type !== "oneWay") {
         continue;

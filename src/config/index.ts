@@ -18,7 +18,8 @@ export interface CopyTradingConfig {
   followerPrivateKey: `0x${string}`;
   // ALWAYS present, but may be undefined if you want to use the follower account address
   followerVaultAddress: `0x${string}` | undefined;
-  syncIntervalMs: number;
+  perpDexs: string[];
+  dryRun: boolean;
   reconciliationIntervalMs: number;
   refreshAccountIntervalMs: number;
   websocketAggregateFills: boolean;
@@ -87,12 +88,17 @@ export function loadConfig(): CopyTradingConfig {
   const websocketAggregateFills =
     (process.env.WEBSOCKET_AGGREGATE_FILLS ?? "true") === "true";
 
+  const perpDexs = [...new Set((process.env.HYPERLIQUID_PERP_DEXS ?? "")
+    .split(",").map((dex) => dex.trim()).filter(Boolean))];
+  const dryRun = (process.env.DRY_RUN ?? "true") !== "false";
+
   const config: CopyTradingConfig = {
     environment,
     leaderAddress,
     followerPrivateKey,
     followerVaultAddress,
-    syncIntervalMs,
+    perpDexs,
+    dryRun,
     reconciliationIntervalMs,
     refreshAccountIntervalMs,
     websocketAggregateFills,
@@ -104,6 +110,7 @@ export function loadConfig(): CopyTradingConfig {
   console.log("[CONFIG] Leader:", leaderAddress);
   console.log("[CONFIG] Vault:", followerVaultAddress);
   console.log("[CONFIG] Risk:", risk);
+  console.log("[CONFIG] Dry run:", dryRun);
 
   return config;
 }
