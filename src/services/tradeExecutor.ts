@@ -14,7 +14,7 @@ import { randomUUID } from "node:crypto";
 import type { RiskConfig } from "../config/index.js";
 import { logger, type Logger } from "../utils/logger.js";
 import { clamp } from "../utils/math.js";
-import { LeaderState } from "../domain/leaderState.js";
+import { combineLeaderTargets, LeaderState } from "../domain/leaderState.js";
 import { FollowerState, type PositionDelta } from "../domain/followerState.js";
 import { MarketMetadataService } from "./marketMetadata.js";
 
@@ -44,6 +44,7 @@ interface TradeExecutorDeps {
   followerAddress: `0x${string}`;
   /** Leader state store */
   leaderState: LeaderState;
+  leaderAllocations?: { state: LeaderState; weight: number }[];
   /** Follower state store */
   followerState: FollowerState;
   /** Market metadata service for asset details and mark prices */
@@ -87,14 +88,15 @@ export class TradeExecutor {
       await this.deps.metadataService.refreshMarkPrices();
 
       await this.deps.reconcile();
-      if (!(this.deps.leaderState.getMetrics().accountValueUsd > 0) ||
+      const leaders = this.deps.leaderAllocations ?? [{ state: this.deps.leaderState, weight: 1 }];
+      if (leaders.some(({ state }) => !(state.getMetrics().accountValueUsd > 0)) ||
           !(this.deps.followerState.getMetrics().accountValueUsd > 0)) {
         this.log.warn("Skipping copy sync because account equity is unavailable");
         return;
       }
 
       // Compute leader's current leverage for each position
-      const targets = this.deps.leaderState.computeTargets(this.deps.metadataService);
+      const targets = combineLeaderTargets(leaders, this.deps.metadataService);
       
       if (targets.length > 0) {
         this.log.debug("Leader positions and leverage", {

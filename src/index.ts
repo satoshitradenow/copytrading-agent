@@ -49,6 +49,7 @@ async function main() {
 
     // State stores for leader and follower positions
     const leaderState = new LeaderState();
+    const allocations = config.leaders.map((leader, index) => ({ ...leader, state: index === 0 ? leaderState : new LeaderState() }));
     const followerState = new FollowerState();
 
     // Service to fetch and cache market metadata (decimals, max leverage, etc.)
@@ -62,6 +63,7 @@ async function main() {
       followerState,
       clients.followerTradingAddress,
       logger,
+      allocations.slice(1),
     );
 
     // Core service that computes deltas and executes follower orders
@@ -75,6 +77,7 @@ async function main() {
       vaultAddress: config.followerVaultAddress,
       followerAddress: clients.followerTradingAddress,
       leaderState,
+      leaderAllocations: allocations,
       followerState,
       metadataService,
       risk: config.risk,
@@ -82,15 +85,15 @@ async function main() {
     });
 
     // WebSocket subscription service for real-time leader fill updates
-    const subscriptions = new SubscriptionService(
+    const subscriptions = allocations.map(({ address }) => new SubscriptionService(
       clients.subscriptionClient,
-      config,
+      { ...config, leaderAddress: address },
       () => tradeExecutor.syncWithLeader(),
       logger,
-    );
+    ));
 
     // Start WebSocket subscriptions to leader fills
-    await subscriptions.start();
+    await Promise.all(subscriptions.map((subscription) => subscription.start()));
 
     /**
      * Background polling loop to periodically sync follower with leader.
@@ -113,7 +116,7 @@ async function main() {
      */
     const shutdown = async (signal: string) => {
       logger.warn(`Received ${signal}, shutting down`);
-      await subscriptions.stop().catch((error) => logger.error("Failed to stop subscriptions cleanly", { error }));
+      await Promise.all(subscriptions.map((subscription) => subscription.stop())).catch((error) => logger.error("Failed to stop subscriptions cleanly", { error }));
       await clients.wsTransport.close().catch(() => undefined);
       process.exit(0);
     };

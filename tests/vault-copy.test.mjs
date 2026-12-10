@@ -4,7 +4,7 @@ import { ExchangeClient } from "@nktkas/hyperliquid";
 import { privateKeyToAccount } from "viem/accounts";
 import { assertRegularAccountRoute } from "../dist/clients/hyperliquid.js";
 import { loadConfig } from "../dist/config/index.js";
-import { LeaderState } from "../dist/domain/leaderState.js";
+import { combineLeaderTargets, LeaderState } from "../dist/domain/leaderState.js";
 import { FollowerState } from "../dist/domain/followerState.js";
 import { MarketMetadataService } from "../dist/services/marketMetadata.js";
 import { Reconciler } from "../dist/services/reconciler.js";
@@ -168,4 +168,19 @@ test("configuration blocks mixed destinations and a keyless live run", () => {
   } finally {
     process.env = env;
   }
+});
+
+test("three quarter allocations keep the unused quarter unallocated and net opposing positions", () => {
+  const firstLeader = new LeaderState();
+  const flatLeader = new LeaderState();
+  const thirdLeader = new LeaderState();
+  firstLeader.applyClearinghouseStates([state("1000", "ETH", "10", "100")]);
+  flatLeader.applyClearinghouseStates([state("1000")]);
+  thirdLeader.applyClearinghouseStates([state("1000", "ETH", "-2", "100")]);
+
+  const targets = combineLeaderTargets(
+    [firstLeader, flatLeader, thirdLeader].map((state) => ({ state, weight: 0.25 })),
+    { getMarkPrice: () => 100 },
+  );
+  assert.deepEqual(targets, [{ coin: "ETH", leaderSize: 1, leaderLeverage: 0.2, markPrice: 100 }]);
 });

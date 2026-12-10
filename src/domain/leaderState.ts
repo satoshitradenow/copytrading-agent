@@ -73,3 +73,21 @@ export class LeaderState extends TraderStateStore {
     return this.getPositions().get(coin);
   }
 }
+
+/** Net weighted signed exposure before applying follower risk limits. */
+export function combineLeaderTargets(
+  allocations: { state: LeaderState; weight: number }[],
+  metadataService: MarketMetadataService,
+): TargetPosition[] {
+  const net = new Map<string, { exposure: number; markPrice: number }>();
+  for (const { state, weight } of allocations) {
+    for (const target of state.computeTargets(metadataService)) {
+      const exposure = (net.get(target.coin)?.exposure ?? 0) +
+        Math.sign(target.leaderSize) * target.leaderLeverage * weight;
+      net.set(target.coin, { exposure, markPrice: target.markPrice });
+    }
+  }
+  return Array.from(net, ([coin, { exposure, markPrice }]) => ({
+    coin, leaderSize: Math.sign(exposure), leaderLeverage: Math.abs(exposure), markPrice,
+  }));
+}
