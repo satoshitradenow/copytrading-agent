@@ -15,8 +15,8 @@ export interface RiskConfig {
 export interface CopyTradingConfig {
   environment: HyperliquidEnvironment;
   leaderAddress: `0x${string}`;
-  followerPrivateKey: `0x${string}`;
-  // ALWAYS present, but may be undefined if you want to use the follower account address
+  followerPrivateKey: `0x${string}` | undefined;
+  followerAccountAddress: `0x${string}` | undefined;
   followerVaultAddress: `0x${string}` | undefined;
   perpDexs: string[];
   dryRun: boolean;
@@ -40,20 +40,33 @@ function normalizeEnvironment(raw: string | undefined): HyperliquidEnvironment {
   return "main";
 }
 
+function readAddress(name: string): `0x${string}` | undefined {
+  const value = process.env[name]?.trim().toLowerCase();
+  if (!value) return undefined;
+  if (!/^0x[0-9a-f]{40}$/.test(value) || /^0x0{40}$/.test(value)) {
+    throw new Error(`${name} must be a nonzero Hyperliquid address`);
+  }
+  return value as `0x${string}`;
+}
+
 export function loadConfig(): CopyTradingConfig {
   const environment = normalizeEnvironment(process.env.HYPERLIQUID_ENVIRONMENT);
 
-  const leaderAddress = process.env.LEADER_ADDRESS as `0x${string}`;
-  const followerPrivateKey = process.env.FOLLOWER_PRIVATE_KEY as `0x${string}`;
-  const followerVaultAddress = process.env.FOLLOWER_VAULT_ADDRESS as
-    | `0x${string}`
-    | undefined;
+  const dryRun = (process.env.DRY_RUN ?? "true") !== "false";
+  const leaderAddress = readAddress("LEADER_ADDRESS");
+  const followerAccountAddress = readAddress("FOLLOWER_ACCOUNT_ADDRESS");
+  const followerVaultAddress = readAddress("FOLLOWER_VAULT_ADDRESS");
+  const followerPrivateKey = process.env.FOLLOWER_PRIVATE_KEY?.trim() as `0x${string}` | undefined;
 
-  if (!leaderAddress) {
-    throw new Error("LEADER_ADDRESS is required");
+  if (!leaderAddress) throw new Error("LEADER_ADDRESS is required");
+  if (Boolean(followerAccountAddress) === Boolean(followerVaultAddress)) {
+    throw new Error("Set exactly one of FOLLOWER_ACCOUNT_ADDRESS or FOLLOWER_VAULT_ADDRESS");
   }
-  if (!followerPrivateKey) {
-    throw new Error("FOLLOWER_PRIVATE_KEY is required");
+  if (leaderAddress === (followerAccountAddress ?? followerVaultAddress)) {
+    throw new Error("Leader and destination must be different");
+  }
+  if (!dryRun && !followerPrivateKey) {
+    throw new Error("FOLLOWER_PRIVATE_KEY is required for live execution");
   }
 
   // ==== Risk config ====
@@ -90,12 +103,11 @@ export function loadConfig(): CopyTradingConfig {
 
   const perpDexs = [...new Set((process.env.HYPERLIQUID_PERP_DEXS ?? "")
     .split(",").map((dex) => dex.trim()).filter(Boolean))];
-  const dryRun = (process.env.DRY_RUN ?? "true") !== "false";
-
   const config: CopyTradingConfig = {
     environment,
     leaderAddress,
     followerPrivateKey,
+    followerAccountAddress,
     followerVaultAddress,
     perpDexs,
     dryRun,
@@ -108,7 +120,9 @@ export function loadConfig(): CopyTradingConfig {
   // Safety logs – you'll see these on Render startup.
   console.log("[CONFIG] Environment:", environment);
   console.log("[CONFIG] Leader:", leaderAddress);
-  console.log("[CONFIG] Vault:", followerVaultAddress);
+  console.log("[CONFIG] Destination:", followerVaultAddress
+    ? { type: "vault", address: followerVaultAddress }
+    : { type: "account", address: followerAccountAddress });
   console.log("[CONFIG] Risk:", risk);
   console.log("[CONFIG] Dry run:", dryRun);
 

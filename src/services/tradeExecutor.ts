@@ -38,6 +38,7 @@ interface TradeExecutorDeps {
   exchangeClient: hl.ExchangeClient;
   reconcile: () => Promise<void>;
   dryRun: boolean;
+  verifyRoute?: (() => Promise<void>) | undefined;
   vaultAddress: `0x${string}` | undefined;
   /** Follower trading address */
   followerAddress: `0x${string}`;
@@ -170,6 +171,7 @@ export class TradeExecutor {
 
       // Submit all orders as a batch (no grouping)
       try {
+        await this.deps.verifyRoute?.();
         const response = await this.deps.exchangeClient.order({
           orders,
           grouping: "na",

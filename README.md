@@ -46,8 +46,10 @@ Portal: [SigmaArena](https://sigmaarena.com)
    cp .env.example .env
    ```
    - `LEADER_ADDRESS`: wallet you want to mirror.
-   - `FOLLOWER_PRIVATE_KEY`: private key for your follower API wallet.
-   - `FOLLOWER_VAULT_ADDRESS` (optional): set if your follower trades through a vault instead of the base account.
+   - Set exactly one destination: `FOLLOWER_ACCOUNT_ADDRESS` for direct account orders, or `FOLLOWER_VAULT_ADDRESS` for vault orders.
+   - `FOLLOWER_PRIVATE_KEY` is the dedicated API wallet key for live execution. A read-only dry run can leave it blank.
+   - Keep each copier in its own working directory or service with its own environment and API wallet. The regular-account copier checks that its signer is an API wallet authorized by the configured public account before submitting an order.
+   - The copier reconciles positions on the configured destination. Use an account or vault whose positions you want it to manage, and stop any other copier targeting that same destination before enabling live orders.
    - Set `HYPERLIQUID_PERP_DEXS=xyz` to include Trade.xyz alongside native perps. Unified accounts are sized using shared USDC collateral. Portfolio margin is currently unsupported.
    - `DRY_RUN` defaults to `true`. Review the planned orders and vault address before setting it to `false`.
    - Adjust risk knobs (`COPY_RATIO`, `MAX_LEVERAGE`, etc.) as needed.

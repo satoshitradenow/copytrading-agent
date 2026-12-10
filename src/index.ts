@@ -15,7 +15,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import * as dotenv from "dotenv";
 import { loadConfig } from "./config/index.js";
-import { createHyperliquidClients } from "./clients/hyperliquid.js";
+import { assertRegularAccountRoute, createHyperliquidClients } from "./clients/hyperliquid.js";
 import { LeaderState } from "./domain/leaderState.js";
 import { FollowerState } from "./domain/followerState.js";
 import { MarketMetadataService } from "./services/marketMetadata.js";
@@ -37,6 +37,15 @@ async function main() {
 
     // Initialize Hyperliquid API clients (HTTP + WebSocket)
     const clients = createHyperliquidClients(config);
+
+    const regularAccount = config.followerAccountAddress;
+    if (regularAccount) {
+      await assertRegularAccountRoute(
+        clients.httpTransport,
+        regularAccount,
+        config.followerPrivateKey ? clients.followerAccount.address : undefined,
+      );
+    }
 
     // State stores for leader and follower positions
     const leaderState = new LeaderState();
@@ -60,6 +69,9 @@ async function main() {
       exchangeClient: clients.exchangeClient,
       reconcile: () => reconciler.reconcileOnce(),
       dryRun: config.dryRun,
+      verifyRoute: regularAccount
+        ? () => assertRegularAccountRoute(clients.httpTransport, regularAccount, clients.followerAccount.address)
+        : undefined,
       vaultAddress: config.followerVaultAddress,
       followerAddress: clients.followerTradingAddress,
       leaderState,
