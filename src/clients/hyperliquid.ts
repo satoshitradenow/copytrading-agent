@@ -7,7 +7,7 @@
 
 import * as hl from "@nktkas/hyperliquid";
 import WebSocket from "ws";
-import { privateKeyToAccount } from "viem/accounts";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import type { CopyTradingConfig, HyperliquidEnvironment } from "../config/index.js";
 import { logger } from "../utils/logger.js";
 
@@ -44,6 +44,27 @@ export interface HyperliquidClients {
  * @param config - Copy trading configuration
  * @returns Initialized client bundle
  */
+export async function assertRegularAccountRoute(
+  transport: Pick<hl.HttpTransport, "request">,
+  destination: `0x${string}`,
+  signer?: `0x${string}`,
+): Promise<void> {
+  const getRole = (user: `0x${string}`) => transport.request<{
+    role: string;
+    data?: { user?: string };
+  }>("info", { type: "userRole", user });
+  const [account, agent] = await Promise.all([
+    getRole(destination),
+    signer ? getRole(signer) : undefined,
+  ]);
+  if (account?.role !== "user") {
+    throw new Error("Regular-account destination is not a Hyperliquid user account");
+  }
+  if (signer && (agent?.role !== "agent" || agent.data?.user?.toLowerCase() !== destination.toLowerCase())) {
+    throw new Error("API wallet is not authorized by the configured regular account");
+  }
+}
+
 export function createHyperliquidClients(config: CopyTradingConfig): HyperliquidClients {
   /**
    * Node.js WebSocket adapter for the Hyperliquid SDK.
@@ -97,10 +118,14 @@ export function createHyperliquidClients(config: CopyTradingConfig): Hyperliquid
   });
 
   // Convert follower private key to viem account for signing
-  const followerAccount = privateKeyToAccount(config.followerPrivateKey);
+  if (!config.dryRun && !config.followerPrivateKey) {
+    throw new Error("Live copier requires an API wallet key");
+  }
+  const followerAccount = privateKeyToAccount(config.followerPrivateKey ?? generatePrivateKey());
 
   // Determine trading address: use vault if specified, otherwise use wallet address
-  const followerTradingAddress = (config.followerVaultAddress ?? followerAccount.address) as `0x${string}`;
+  const followerTradingAddress = config.followerVaultAddress ?? config.followerAccountAddress;
+  if (!followerTradingAddress) throw new Error("Missing follower destination");
 
   // Create Info API client for read-only queries
   const infoClient = new hl.InfoClient({ transport: httpTransport });

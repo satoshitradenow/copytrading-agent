@@ -5,7 +5,7 @@
  * - Asset metadata (asset IDs, size decimals, max leverage)
  * - Current mark prices for all assets
  *
- * Metadata is loaded once on initialization and mark prices can be refreshed periodically.
+ * DEX indices are resolved once and market metadata is refreshed with mark prices.
  */
 
 import type * as hl from "@nktkas/hyperliquid";
@@ -35,36 +35,13 @@ export class MarketMetadataService {
   private readonly coinToMeta = new Map<string, AssetMetadata>();
   private readonly coinToMarkPx = new Map<string, number>();
 
-  constructor(private readonly infoClient: hl.InfoClient, private readonly log: Logger = logger) {}
+  private dexOffsets = new Map<string, number>();
 
-  /**
-   * Ensures market metadata is loaded, fetching from API if needed.
-   * Safe to call multiple times (no-op if already loaded).
-   *
-   * @param signal - Optional abort signal to cancel the request
-   */
-  async ensureLoaded(signal?: AbortSignal) {
-    if (this.loaded) {
-      return;
-    }
-    const [meta, contexts] = await this.infoClient.metaAndAssetCtxs(undefined, signal);
-    meta.universe.forEach((entry, index) => {
-      const metadata: AssetMetadata = {
-        assetId: index,
-        coin: entry.name,
-        maxLeverage: entry.maxLeverage,
-        sizeDecimals: entry.szDecimals,
-        marginTableId: entry.marginTableId,
-      };
-      this.coinToMeta.set(entry.name, metadata);
-      const ctx = contexts[index];
-      if (ctx) {
-        this.coinToMarkPx.set(entry.name, Number(ctx.markPx));
-      }
-    });
-    this.loaded = true;
-    this.log.info("Loaded Hyperliquid market metadata", { assets: this.coinToMeta.size });
-  }
+  constructor(
+    private readonly infoClient: hl.InfoClient,
+    private readonly perpDexs: string[],
+    private readonly log: Logger = logger,
+  ) {}
 
   /**
    * Gets metadata for a coin, returning undefined if not found.
@@ -93,23 +70,36 @@ export class MarketMetadataService {
   }
 
   /**
-   * Refreshes mark prices from the API without reloading metadata.
-   * If metadata is not yet loaded, performs a full load instead.
+   * Refreshes active perp metadata and mark prices from the configured DEXs.
    *
    * @param signal - Optional abort signal to cancel the request
    */
   async refreshMarkPrices(signal?: AbortSignal) {
-    if (!this.loaded) {
-      await this.ensureLoaded(signal);
-      return;
-    }
-    const [meta, contexts] = await this.infoClient.metaAndAssetCtxs(undefined, signal);
-    meta.universe.forEach((entry, index) => {
-      const ctx = contexts[index];
-      if (ctx) {
-        this.coinToMarkPx.set(entry.name, Number(ctx.markPx));
+    if (!this.loaded && this.perpDexs.length > 0) {
+      const dexes = await this.infoClient.perpDexs(signal);
+      for (const dex of this.perpDexs) {
+        const index = dexes.findIndex((entry) => entry?.name === dex);
+        if (index < 1) throw new Error(`Unknown Hyperliquid perp DEX: ${dex}`);
+        this.dexOffsets.set(dex, 100_000 + index * 10_000);
       }
-    });
-    this.log.debug("Refreshed mark prices");
+    }
+    const markets = await Promise.all([undefined, ...this.perpDexs].map(async (dex) => ({
+      offset: dex ? this.dexOffsets.get(dex)! : 0,
+      data: await this.infoClient.metaAndAssetCtxs(dex ? { dex } : undefined, signal),
+    })));
+    for (const { offset, data: [meta, contexts] } of markets) {
+      meta.universe.forEach((entry, index) => {
+        this.coinToMeta.set(entry.name, {
+          assetId: offset + index,
+          coin: entry.name,
+          maxLeverage: entry.maxLeverage,
+          sizeDecimals: entry.szDecimals,
+          marginTableId: entry.marginTableId,
+        });
+        this.coinToMarkPx.set(entry.name, Number(contexts[index]?.markPx));
+      });
+    }
+    this.loaded = true;
+    this.log.debug("Refreshed market metadata and mark prices");
   }
 }

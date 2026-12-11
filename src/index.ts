@@ -15,7 +15,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import * as dotenv from "dotenv";
 import { loadConfig } from "./config/index.js";
-import { createHyperliquidClients } from "./clients/hyperliquid.js";
+import { assertRegularAccountRoute, createHyperliquidClients } from "./clients/hyperliquid.js";
 import { LeaderState } from "./domain/leaderState.js";
 import { FollowerState } from "./domain/followerState.js";
 import { MarketMetadataService } from "./services/marketMetadata.js";
@@ -38,52 +38,62 @@ async function main() {
     // Initialize Hyperliquid API clients (HTTP + WebSocket)
     const clients = createHyperliquidClients(config);
 
+    const regularAccount = config.followerAccountAddress;
+    if (regularAccount) {
+      await assertRegularAccountRoute(
+        clients.httpTransport,
+        regularAccount,
+        config.followerPrivateKey ? clients.followerAccount.address : undefined,
+      );
+    }
+
     // State stores for leader and follower positions
     const leaderState = new LeaderState();
+    const allocations = config.leaders.map((leader, index) => ({ ...leader, state: index === 0 ? leaderState : new LeaderState() }));
     const followerState = new FollowerState();
 
     // Service to fetch and cache market metadata (decimals, max leverage, etc.)
-    const metadataService = new MarketMetadataService(clients.infoClient, logger);
+    const metadataService = new MarketMetadataService(clients.infoClient, config.perpDexs, logger);
+
+    const reconciler = new Reconciler(
+      clients.infoClient,
+      clients.httpTransport,
+      config,
+      leaderState,
+      followerState,
+      clients.followerTradingAddress,
+      logger,
+      allocations.slice(1),
+    );
 
     // Core service that computes deltas and executes follower orders
     const tradeExecutor = new TradeExecutor({
       exchangeClient: clients.exchangeClient,
-      infoClient: clients.infoClient,
+      reconcile: () => reconciler.reconcileOnce(),
+      dryRun: config.dryRun,
+      verifyRoute: regularAccount
+        ? () => assertRegularAccountRoute(clients.httpTransport, regularAccount, clients.followerAccount.address)
+        : undefined,
+      vaultAddress: config.followerVaultAddress,
       followerAddress: clients.followerTradingAddress,
       leaderState,
+      leaderAllocations: allocations,
       followerState,
       metadataService,
       risk: config.risk,
       log: logger,
     });
 
-    // Periodic reconciliation service to sync full account state from Hyperliquid API
-    const reconciler = new Reconciler(
-      clients.infoClient,
-      config,
-      leaderState,
-      followerState,
-      clients.followerTradingAddress,
-      logger,
-    );
-
     // WebSocket subscription service for real-time leader fill updates
-    const subscriptions = new SubscriptionService(
+    const subscriptions = allocations.map(({ address }) => new SubscriptionService(
       clients.subscriptionClient,
-      config,
-      leaderState,
+      { ...config, leaderAddress: address },
       () => tradeExecutor.syncWithLeader(),
       logger,
-    );
+    ));
 
     // Start WebSocket subscriptions to leader fills
-    await subscriptions.start();
-
-    // Perform initial reconciliation to sync state
-    await reconciler.reconcileOnce();
-
-    // Start periodic reconciliation loop
-    reconciler.start();
+    await Promise.all(subscriptions.map((subscription) => subscription.start()));
 
     /**
      * Background polling loop to periodically sync follower with leader.
@@ -94,7 +104,7 @@ async function main() {
         await tradeExecutor.syncWithLeader().catch((error) => {
           logger.error("Periodic sync failed", { error });
         });
-        await delay(config.refreshAccountIntervalMs);
+        await delay(Math.min(config.refreshAccountIntervalMs, config.reconciliationIntervalMs));
       }
     };
 
@@ -106,8 +116,7 @@ async function main() {
      */
     const shutdown = async (signal: string) => {
       logger.warn(`Received ${signal}, shutting down`);
-      await subscriptions.stop().catch((error) => logger.error("Failed to stop subscriptions cleanly", { error }));
-      reconciler.stop();
+      await Promise.all(subscriptions.map((subscription) => subscription.stop())).catch((error) => logger.error("Failed to stop subscriptions cleanly", { error }));
       await clients.wsTransport.close().catch(() => undefined);
       process.exit(0);
     };
@@ -121,38 +130,3 @@ async function main() {
 }
 
 void main();
-
-// ==== HARD KILL syncWithLeader (no-op copy-only mode) ====
-// Any calls to TradeExecutor.syncWithLeader (periodic sync / drift correction)
-// will now do nothing. Copy trading still works because that's handled by
-// separate methods that respond to leader fills.
-
-(TradeExecutor as any).prototype.syncWithLeader = async function () {
-  try {
-    if (this.logger && typeof this.logger.info === "function") {
-      this.logger.info({
-        message: "syncWithLeader disabled (no-op, copy-only mode, no drift rebalancing)",
-      });
-    }
-  } catch {
-    // ignore logging problems
-  }
-  return;
-};
-
-// ==== REFINED PATCH: Disable only rebalancing, not new trade copies ====
-const originalSyncWithLeader = TradeExecutor.prototype.syncWithLeader;
-
-(TradeExecutor as any).prototype.syncWithLeader = async function () {
-  const isRebalanceCall = this.someInternalRebalanceFlag || false;
-
-  if (isRebalanceCall) {
-    if (this.logger && typeof this.logger.info === "function") {
-      this.logger.info({ message: "Rebalancing no-op: ignoring rebalancing syncWithLeader call" });
-    }
-    return; // Ignore rebalancing calls
-  }
-
-  // For actual new trade copy calls, run the original function
-  return originalSyncWithLeader.apply(this, arguments);
-};

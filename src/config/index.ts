@@ -12,13 +12,20 @@ export interface RiskConfig {
   maxSlippageBps: number;
 }
 
+export interface LeaderAllocation {
+  address: `0x${string}`;
+  weight: number;
+}
+
 export interface CopyTradingConfig {
   environment: HyperliquidEnvironment;
   leaderAddress: `0x${string}`;
-  followerPrivateKey: `0x${string}`;
-  // ALWAYS present, but may be undefined if you want to use the follower account address
+  leaders: LeaderAllocation[];
+  followerPrivateKey: `0x${string}` | undefined;
+  followerAccountAddress: `0x${string}` | undefined;
   followerVaultAddress: `0x${string}` | undefined;
-  syncIntervalMs: number;
+  perpDexs: string[];
+  dryRun: boolean;
   reconciliationIntervalMs: number;
   refreshAccountIntervalMs: number;
   websocketAggregateFills: boolean;
@@ -39,20 +46,48 @@ function normalizeEnvironment(raw: string | undefined): HyperliquidEnvironment {
   return "main";
 }
 
+function readAddress(name: string): `0x${string}` | undefined {
+  const value = process.env[name]?.trim().toLowerCase();
+  if (!value) return undefined;
+  if (!/^0x[0-9a-f]{40}$/.test(value) || /^0x0{40}$/.test(value)) {
+    throw new Error(`${name} must be a nonzero Hyperliquid address`);
+  }
+  return value as `0x${string}`;
+}
+
 export function loadConfig(): CopyTradingConfig {
   const environment = normalizeEnvironment(process.env.HYPERLIQUID_ENVIRONMENT);
 
-  const leaderAddress = process.env.LEADER_ADDRESS as `0x${string}`;
-  const followerPrivateKey = process.env.FOLLOWER_PRIVATE_KEY as `0x${string}`;
-  const followerVaultAddress = process.env.FOLLOWER_VAULT_ADDRESS as
-    | `0x${string}`
-    | undefined;
+  const dryRun = (process.env.DRY_RUN ?? "true") !== "false";
+  const rawLeaders = process.env.LEADER_ALLOCATIONS?.trim();
+  const leaders: LeaderAllocation[] = rawLeaders ? rawLeaders.split(",").map((entry) => {
+    const [address, fraction, extra] = entry.trim().toLowerCase().split(":");
+    const weight = Number(fraction);
+    if (!address || !/^0x[0-9a-f]{40}$/.test(address) || /^0x0{40}$/.test(address) ||
+        extra !== undefined || !(weight > 0 && weight <= 1)) {
+      throw new Error("LEADER_ALLOCATIONS must contain address:fraction entries");
+    }
+    return { address: address as `0x${string}`, weight };
+  }) : [];
+  const leaderAddress = leaders[0]?.address ?? readAddress("LEADER_ADDRESS");
+  const followerAccountAddress = readAddress("FOLLOWER_ACCOUNT_ADDRESS");
+  const followerVaultAddress = readAddress("FOLLOWER_VAULT_ADDRESS");
+  const followerPrivateKey = process.env.FOLLOWER_PRIVATE_KEY?.trim() as `0x${string}` | undefined;
 
-  if (!leaderAddress) {
-    throw new Error("LEADER_ADDRESS is required");
+  if (!leaderAddress) throw new Error("LEADER_ADDRESS or LEADER_ALLOCATIONS is required");
+  if (!leaders.length) leaders.push({ address: leaderAddress, weight: 1 });
+  if (leaders.reduce((sum, leader) => sum + leader.weight, 0) > 1 + 1e-9 ||
+      new Set(leaders.map((leader) => leader.address)).size !== leaders.length) {
+    throw new Error("Leader allocations must be unique and total at most 100%");
   }
-  if (!followerPrivateKey) {
-    throw new Error("FOLLOWER_PRIVATE_KEY is required");
+  if (Boolean(followerAccountAddress) === Boolean(followerVaultAddress)) {
+    throw new Error("Set exactly one of FOLLOWER_ACCOUNT_ADDRESS or FOLLOWER_VAULT_ADDRESS");
+  }
+  if (leaders.some(({ address }) => address === (followerAccountAddress ?? followerVaultAddress))) {
+    throw new Error("Leader and destination must be different");
+  }
+  if (!dryRun && !followerPrivateKey) {
+    throw new Error("FOLLOWER_PRIVATE_KEY is required for live execution");
   }
 
   // ==== Risk config ====
@@ -87,12 +122,17 @@ export function loadConfig(): CopyTradingConfig {
   const websocketAggregateFills =
     (process.env.WEBSOCKET_AGGREGATE_FILLS ?? "true") === "true";
 
+  const perpDexs = [...new Set((process.env.HYPERLIQUID_PERP_DEXS ?? "")
+    .split(",").map((dex) => dex.trim()).filter(Boolean))];
   const config: CopyTradingConfig = {
     environment,
     leaderAddress,
+    leaders,
     followerPrivateKey,
+    followerAccountAddress,
     followerVaultAddress,
-    syncIntervalMs,
+    perpDexs,
+    dryRun,
     reconciliationIntervalMs,
     refreshAccountIntervalMs,
     websocketAggregateFills,
@@ -101,9 +141,12 @@ export function loadConfig(): CopyTradingConfig {
 
   // Safety logs – you'll see these on Render startup.
   console.log("[CONFIG] Environment:", environment);
-  console.log("[CONFIG] Leader:", leaderAddress);
-  console.log("[CONFIG] Vault:", followerVaultAddress);
+  console.log("[CONFIG] Leaders:", leaders);
+  console.log("[CONFIG] Destination:", followerVaultAddress
+    ? { type: "vault", address: followerVaultAddress }
+    : { type: "account", address: followerAccountAddress });
   console.log("[CONFIG] Risk:", risk);
+  console.log("[CONFIG] Dry run:", dryRun);
 
   return config;
 }

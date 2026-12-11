@@ -43,11 +43,15 @@ Portal: [SigmaArena](https://sigmaarena.com)
    ```
 2. Copy the sample environment and fill in your keys:
    ```bash
-   cp examples/.env.example .env
+   cp .env.example .env
    ```
-   - `LEADER_ADDRESS`: wallet you want to mirror.
-   - `FOLLOWER_PRIVATE_KEY`: private key for your follower API wallet.
-   - `FOLLOWER_VAULT_ADDRESS` (optional): set if your follower trades through a vault instead of the base account.
+   - Set `LEADER_ADDRESS` for a single wallet, or use `LEADER_ALLOCATIONS` with comma-separated `address:fraction` entries for multiple wallets. Weights may total less than 100%; unused weight stays unallocated. `COPY_RATIO` scales the resulting net exposure.
+   - Set exactly one destination: `FOLLOWER_ACCOUNT_ADDRESS` for direct account orders, or `FOLLOWER_VAULT_ADDRESS` for vault orders.
+   - `FOLLOWER_PRIVATE_KEY` is the dedicated API wallet key for live execution. A read-only dry run can leave it blank.
+   - Keep each copier in its own working directory or service with its own environment and API wallet. The regular-account copier checks that its signer is an API wallet authorized by the configured public account before submitting an order.
+   - The copier reconciles positions on the configured destination. Use an account or vault whose positions you want it to manage, and stop any other copier targeting that same destination before enabling live orders.
+   - Set `HYPERLIQUID_PERP_DEXS=xyz` to include Trade.xyz alongside native perps. Unified accounts are sized using shared USDC collateral. Portfolio-margin leaders use total account equity from the portfolio endpoint. Portfolio-margin destinations are unsupported.
+   - `DRY_RUN` defaults to `true`. Review the planned orders and vault address before setting it to `false`.
    - Adjust risk knobs (`COPY_RATIO`, `MAX_LEVERAGE`, etc.) as needed.
    - Set `INVERSE=true` to inverse copytrade (leader long → follower short, and vice versa).
 3. Build the project:
@@ -129,7 +133,7 @@ eigenx app upgrade <app-name>
 For full CLI reference, see the [EigenX Documentation](https://github.com/Layr-Labs/eigenx-cli).
 
 ## Testing
-- No automated tests are bundled yet. Add your own checks or dry-run on Hyperliquid testnet before risking capital.
+- Run `npm run build && npm test` to check order planning and signed vault routing against a mocked exchange transport. Use dry run to review the intended live market and vault configuration.
 
 ## Project Layout
 - `src/index.ts` — entrypoint wiring transports, subscriptions, reconciliation loop, and trade executor.
@@ -137,8 +141,8 @@ For full CLI reference, see the [EigenX Documentation](https://github.com/Layr-L
 - `src/clients` — Hyperliquid SDK client/transport factories.
 - `src/domain` — shared trader state logic plus leader/follower specializations.
 - `src/services` — subscriptions, market metadata, reconciler, and order executor.
-- `examples/.env.example` — reference environment variables.
+- `.env.example` — reference environment variables.
 
 ## Notes
 - The repo uses ESM modules (`"type": "module"`); Node 20+ is recommended.
-- Network access and trading actions happen against the URLs defined in the Hyperliquid SDK transports. Set `HYPERLIQUID_ENVIRONMENT=testnet` to dry-run safely.
+- Network access and trading actions happen against the URLs defined in the Hyperliquid SDK transports. Set `HYPERLIQUID_ENVIRONMENT=testnet` when testing order execution on testnet. Dry-run mode is available on either network.
